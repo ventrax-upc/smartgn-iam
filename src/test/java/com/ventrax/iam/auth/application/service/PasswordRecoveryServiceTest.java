@@ -57,6 +57,7 @@ class PasswordRecoveryServiceTest {
         service =
                 new PasswordRecoveryService(
                         accounts,
+                        org.mockito.Mockito.mock(com.ventrax.iam.auth.application.port.in.IdentityOperations.class),
                         recoveryTokens,
                         codec,
                         notifier,

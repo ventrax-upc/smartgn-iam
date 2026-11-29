@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.ventrax.iam.IamServiceApplication;
 import com.ventrax.iam.auth.application.port.in.IdentityOperations;
+import com.ventrax.iam.auth.application.port.out.ResetTokenCodec;
+import com.ventrax.iam.auth.infrastructure.notification.SecureDeliveryQueue;
 import com.ventrax.iam.auth.infrastructure.security.JwtProvider;
 
 import org.junit.jupiter.api.*;
@@ -25,6 +27,10 @@ class IdentityDatabaseTest {
     @Autowired JdbcTemplate db;
     @Autowired JwtProvider jwt;
     @Autowired JdbcAccountRepository accounts;
+    @Autowired ResetTokenCodec tokenCodec;
+    @Autowired com.ventrax.iam.auth.application.port.out.OneTimeTokenRepository recoveryTokens;
+    @Autowired tools.jackson.databind.ObjectMapper json;
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
 
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry p) {
@@ -71,6 +77,91 @@ class IdentityDatabaseTest {
     }
 
     @Autowired com.ventrax.iam.auth.application.port.in.PasswordRecoveryUseCase recovery;
+
+    @Test
+    void expiredPurchaseActivationCanRecoverWithoutDuplicatingTheReceipt() throws Exception {
+        var account = pending();
+        var deliveries = new LinkedBlockingQueue<String>();
+        var server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/delivery", request -> {
+            try (request) {
+                deliveries.add(new String(request.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                request.sendResponseHeaders(204, -1);
+            }
+        });
+        server.start();
+        try {
+            var queue = new SecureDeliveryQueue(db, json, tokenCodec, transactions,
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/delivery",
+                    "fixture-token", "fixture", "", "");
+            for (int priorAttempts : List.of(0, 1)) {
+                String plain = activation(account.accountId(), true);
+                var before = db.queryForList("SELECT delivery_id FROM iam.secure_deliveries", UUID.class);
+                String pdf = Base64.getEncoder().encodeToString("%PDF-1.7".getBytes(StandardCharsets.UTF_8));
+                queue.queue(Map.of("purpose", "ACTIVATION", "email", account.email(), "token", plain,
+                        "link", "https://spa.example.test/activate-password?token=" + plain,
+                        "expiresAt", java.time.Instant.EPOCH.toString(), "receiptPdf", pdf));
+                var added = db.queryForList("SELECT delivery_id FROM iam.secure_deliveries", UUID.class)
+                        .stream().filter(id -> !before.contains(id)).toList();
+                assertEquals(1, added.size());
+                UUID deliveryId = added.getFirst();
+                db.update("""
+                        UPDATE iam.secure_deliveries SET created_at=now()-interval '365 days', attempts=?
+                        WHERE delivery_id=?
+                        """, priorAttempts, deliveryId);
+                queue.deliver();
+                boolean current = Boolean.TRUE.equals(db.queryForObject(
+                        "SELECT expires_at>now() FROM iam.one_time_tokens WHERE token_hash=?",
+                        Boolean.class, tokenCodec.hash(plain)));
+                var result = db.queryForMap(
+                        "SELECT submitted_at, expired_at FROM iam.secure_deliveries WHERE delivery_id=?", deliveryId);
+                if (priorAttempts == 0) {
+                    assertTrue(current);
+                    assertNotNull(result.get("submitted_at"));
+                    String body = deliveries.poll();
+                    assertNotNull(body);
+                    assertEquals(pdf, json.readTree(body).path("attachments").get(0).path("content").asText());
+                } else {
+                    assertFalse(current);
+                    assertNotNull(result.get("expired_at"));
+                    assertNull(deliveries.poll());
+                }
+            }
+            var codes = new com.ventrax.iam.auth.application.service.PasswordRecoveryCodes(
+                    db, accounts, recoveryTokens, tokenCodec, queue,
+                    java.time.Clock.systemUTC(), "isolated-database-service-key-0123456789");
+            var transaction = new org.springframework.transaction.support.TransactionTemplate(transactions);
+            var before = db.queryForList("SELECT delivery_id FROM iam.secure_deliveries", UUID.class);
+            transaction.execute(status -> codes.send(account.email()));
+            assertEquals(before, db.queryForList("SELECT delivery_id FROM iam.secure_deliveries", UUID.class));
+
+            db.update("UPDATE iam.one_time_tokens SET expires_at=now()-interval '1 second'"
+                    + " WHERE account_id=? AND purpose='ACTIVATION'", account.accountId());
+            UUID challenge = transaction.execute(status -> codes.send(account.email()));
+            var added = db.queryForList("SELECT delivery_id FROM iam.secure_deliveries", UUID.class)
+                    .stream().filter(id -> !before.contains(id)).toList();
+            assertEquals(1, added.size());
+            db.update("UPDATE iam.secure_deliveries SET created_at=now()-interval '365 days'"
+                    + " WHERE delivery_id=?", added.getFirst());
+            queue.deliver();
+            String body = deliveries.poll();
+            assertNotNull(body);
+            var recoveryEmail = json.readTree(body);
+            assertEquals("RECOVERY_CODE", recoveryEmail.path("purpose").asText());
+            assertFalse(recoveryEmail.has("attachments"));
+            String proof = transaction.execute(status ->
+                    codes.verify(challenge, recoveryEmail.path("code").asText()));
+            assertNotNull(proof);
+            recovery.resetPassword(proof, "RecoveredPassword123!");
+            assertEquals("ACTIVE", operations.context(account.accountId()).status());
+            assertThrows(com.ventrax.iam.auth.domain.exception.InvalidRecoveryTokenException.class,
+                    () -> recovery.resetPassword(proof, "AnotherPassword123!"));
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test
     void simultaneousRecoveryRequestsLeaveOnlyOneCurrentLink() throws Exception {
