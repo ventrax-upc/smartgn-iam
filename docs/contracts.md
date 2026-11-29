@@ -35,4 +35,4 @@ The local adapter's `/local-contracts/notifications`, entitlement and event-sink
 
 ## Payments service integration
 
-Configure `smartgn.payments.base-url` and `smartgn.payments.service-token` to query `GET /internal/v1/accounts/{accountId}/entitlements` on Payments. Legacy fixture configuration keys remain fallback configuration names; the queried endpoint is now owned by Payments.
+Configure `smartgn.payments.base-url` and `smartgn.payments.service-token` to query `GET /internal/v1/accounts/{accountId}/entitlements` on Payments. Local fixture configuration keys provide fallback settings in development.

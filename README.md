@@ -8,7 +8,7 @@ Manages account activation, sessions, profiles and delegated access. Private con
 
 ## Run locally
 
-The [integrated startup guide](https://github.com/ventrax-upc/smartgn-api-gateway/blob/develop/README.md#start-all-13-repositories-locally) covers all 13 repositories. The commands below describe this component.
+The [integrated startup guide](https://github.com/ventrax-upc/smartgn-api-gateway/blob/main/README.md#start-all-13-repositories-locally) covers all 13 repositories. The commands below describe this component.
 
 Requirements are Docker Desktop with the Linux engine and PowerShell 7. Keep the SmartGN repositories as siblings for the integrated stack.
 
@@ -35,8 +35,8 @@ delivery queue.
 
 Integrated Compose uses `IAM_EMAIL_MODE=fixture`. In AWS set
 `IAM_EMAIL_MODE=resend`, inject `RESEND_API_KEY` as a server-side secret and
-set `RESEND_FROM_EMAIL` to a sender on a verified domain. This also routes
-IAM activation and legacy recovery emails through Resend.
+set `RESEND_FROM_EMAIL` to a sender on a verified domain. IAM sends activation
+and password recovery emails through Resend in this mode.
 
 ## Verification
 
