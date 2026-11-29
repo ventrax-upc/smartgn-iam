@@ -49,6 +49,8 @@ public interface IdentityOperations {
 
     void activate(String token, String password);
 
+    boolean activatePurchaseAfterMailboxProof(UUID account, String password);
+
     void changePassword(UUID account, String current, String password);
 
     Account context(UUID account);

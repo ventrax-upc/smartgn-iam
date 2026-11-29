@@ -1,6 +1,7 @@
 package com.ventrax.iam.auth.application.service;
 
 import com.ventrax.iam.auth.application.port.in.PasswordRecoveryUseCase;
+import com.ventrax.iam.auth.application.port.in.IdentityOperations;
 import com.ventrax.iam.auth.application.port.out.AccountRepository;
 import com.ventrax.iam.auth.application.port.out.OneTimeTokenRepository;
 import com.ventrax.iam.auth.application.port.out.PasswordResetNotification;
@@ -29,6 +30,7 @@ public class PasswordRecoveryService implements PasswordRecoveryUseCase {
     private static final Logger log = LoggerFactory.getLogger(PasswordRecoveryService.class);
 
     private final AccountRepository accounts;
+    private final IdentityOperations identities;
     private final OneTimeTokenRepository recoveryTokens;
     private final ResetTokenCodec codec;
     private final PasswordResetNotifier notifier;
@@ -39,6 +41,7 @@ public class PasswordRecoveryService implements PasswordRecoveryUseCase {
 
     public PasswordRecoveryService(
             AccountRepository accounts,
+            IdentityOperations identities,
             OneTimeTokenRepository recoveryTokens,
             ResetTokenCodec codec,
             PasswordResetNotifier notifier,
@@ -47,6 +50,7 @@ public class PasswordRecoveryService implements PasswordRecoveryUseCase {
             @Value("${smartgn.password-reset.link-base-url}") String linkBaseUrl,
             @Value("${smartgn.password-reset.expiration-minutes}") long expirationMinutes) {
         this.accounts = accounts;
+        this.identities = identities;
         this.recoveryTokens = recoveryTokens;
         this.codec = codec;
         this.notifier = notifier;
@@ -104,6 +108,8 @@ public class PasswordRecoveryService implements PasswordRecoveryUseCase {
                 accounts.findById(recoveryToken.getAccountId())
                         .orElseThrow(InvalidRecoveryTokenException::new);
 
+        if ("PENDING_ACTIVATION".equals(account.getStatus())
+                && identities.activatePurchaseAfterMailboxProof(account.getId(), newPassword)) return;
         if (!"ACTIVE".equals(account.getStatus())) throw new InvalidRecoveryTokenException();
         account.changePasswordHash(passwordEncoder.encode(newPassword));
         accounts.save(account);

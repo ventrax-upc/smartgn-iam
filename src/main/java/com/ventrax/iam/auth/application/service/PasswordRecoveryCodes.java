@@ -54,10 +54,20 @@ public class PasswordRecoveryCodes {
         }
         UUID challenge = UUID.randomUUID();
         var account = accounts.findByEmail(email).orElse(null);
-        if (account == null || !"ACTIVE".equals(account.getStatus())) {
+        if (account == null) {
             return challenge;
         }
+        boolean active = "ACTIVE".equals(account.getStatus());
+        boolean pendingPurchase = "PENDING_ACTIVATION".equals(account.getStatus())
+                && "PRINCIPAL".equals(account.getKind());
+        if (!active && !pendingPurchase) return challenge;
         db.queryForList("SELECT account_id FROM iam.user_accounts WHERE account_id=? FOR UPDATE", account.getId());
+        if (pendingPurchase && !Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM iam.purchase_receipts WHERE account_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM iam.one_time_tokens
+                        WHERE account_id=? AND purpose='ACTIVATION'
+                          AND used_at IS NULL AND expires_at>now())
+                """, Boolean.class, account.getId(), account.getId()))) return challenge;
         String code = String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
         int saved = db.update("""
                 INSERT INTO iam.password_recovery_codes(account_id,challenge_id,code_hash,expires_at)

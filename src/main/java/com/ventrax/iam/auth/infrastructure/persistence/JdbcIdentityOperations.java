@@ -27,6 +27,7 @@ public class JdbcIdentityOperations implements IdentityOperations {
     private final RestClient installation, payments;
     private final String serviceToken, paymentsToken;
     private final String activationLink;
+    private final boolean checkoutReceiptRequired;
 
     public JdbcIdentityOperations(
             JdbcTemplate db,
@@ -40,7 +41,8 @@ public class JdbcIdentityOperations implements IdentityOperations {
             @Value("${smartgn.payments.service-token:${smartgn.payments.fixture-token:}}")
                     String paymentsToken,
             @Value("${smartgn.activation.link:http://localhost:4200/activate-password}")
-                    String activationLink) {
+                    String activationLink,
+            @Value("${SMARTGN_CHECKOUT_RECEIPT_REQUIRED:false}") boolean checkoutReceiptRequired) {
         this.db = db;
         this.denialAudit = denialAudit;
         this.passwords = passwords;
@@ -49,6 +51,7 @@ public class JdbcIdentityOperations implements IdentityOperations {
         this.serviceToken = serviceToken;
         this.paymentsToken = paymentsToken;
         this.activationLink = activationLink;
+        this.checkoutReceiptRequired = checkoutReceiptRequired;
         var f =
                 new org.springframework.http.client.JdkClientHttpRequestFactory(
                         java.net.http.HttpClient.newBuilder()
@@ -203,9 +206,10 @@ public class JdbcIdentityOperations implements IdentityOperations {
 
     private void queueActivation(UUID id, String email, String receiptPdf) {
         String plain = tokens.generateToken();
-        db.update(
+        var expiry = db.queryForObject(
                 "INSERT INTO iam.one_time_tokens(token_id,account_id,token_hash,purpose,expires_at)"
-                        + " VALUES (?,?,?,'ACTIVATION',now()+interval '30 minutes')",
+                        + " VALUES (?,?,?,'ACTIVATION',now()+interval '30 minutes') RETURNING expires_at",
+                java.time.OffsetDateTime.class,
                 UUID.randomUUID(),
                 id,
                 tokens.hash(plain));
@@ -219,6 +223,7 @@ public class JdbcIdentityOperations implements IdentityOperations {
                         plain,
                         "link",
                         activationLink + "?token=" + plain,
+                        "expiresAt", expiry.toInstant().toString(),
                         "receiptPdf", receiptPdf == null ? "" : receiptPdf));
     }
 
@@ -240,6 +245,9 @@ public class JdbcIdentityOperations implements IdentityOperations {
                         HttpStatus.CONFLICT, "Purchase confirmation conflicts with its receipt");
             return context((UUID) old.get("account_id"));
         }
+        if (checkoutReceiptRequired && !isReceiptPdf(p.receiptPdf())) {
+            throw error(HttpStatus.SERVICE_UNAVAILABLE, "The purchase receipt PDF is not available");
+        }
         Account a = pending(p.email(), p.firstName(), p.lastName(), "PRINCIPAL", p.receiptPdf());
         db.update(
                 "INSERT INTO iam.purchase_receipts(purchase_order_id,event_id,account_id,email)"
@@ -251,18 +259,32 @@ public class JdbcIdentityOperations implements IdentityOperations {
         return a;
     }
 
+    private static boolean isReceiptPdf(String encoded) {
+        if (encoded == null || encoded.isBlank()) return false;
+        try {
+            byte[] content = Base64.getDecoder().decode(encoded);
+            byte[] signature = "%PDF-".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            return content.length > signature.length
+                    && Arrays.equals(content, 0, signature.length, signature, 0, signature.length);
+        } catch (IllegalArgumentException invalidBase64) {
+            return false;
+        }
+    }
+
     @Transactional
     public void activate(String token, String password) {
+        String hash = tokens.hash(token);
         var rows =
                 db.queryForList(
-                        "SELECT * FROM iam.one_time_tokens WHERE token_hash=? AND"
-                            + " purpose='ACTIVATION' AND used_at IS NULL AND expires_at>now() FOR"
-                            + " UPDATE",
-                        tokens.hash(token));
+                        "SELECT a.account_id FROM iam.user_accounts a JOIN iam.one_time_tokens t"
+                            + " ON t.account_id=a.account_id WHERE t.token_hash=?"
+                            + " AND t.purpose='ACTIVATION' FOR UPDATE OF a",
+                        hash);
         if (rows.isEmpty()) throw error(HttpStatus.BAD_REQUEST, "Invalid activation token");
         UUID id = (UUID) rows.getFirst().get("account_id");
-        db.queryForList(
-                "SELECT account_id FROM iam.user_accounts WHERE account_id=? FOR UPDATE", id);
+        if (db.queryForList("SELECT token_id FROM iam.one_time_tokens WHERE token_hash=?"
+                + " AND purpose='ACTIVATION' AND used_at IS NULL AND expires_at>now() FOR UPDATE",
+                hash).isEmpty()) throw error(HttpStatus.BAD_REQUEST, "Invalid activation token");
         Account a = context(id);
         if (!"PENDING_ACTIVATION".equals(a.status()))
             throw error(HttpStatus.BAD_REQUEST, "Invalid activation token");
@@ -278,6 +300,23 @@ public class JdbcIdentityOperations implements IdentityOperations {
                                         id));
         if (!eligible)
             throw error(HttpStatus.CONFLICT, "Activation prerequisites are not confirmed");
+        completeActivation(id, password);
+    }
+
+    @Transactional
+    public boolean activatePurchaseAfterMailboxProof(UUID id, String password) {
+        if (db.queryForList("""
+                SELECT a.account_id FROM iam.user_accounts a
+                WHERE a.account_id=? AND a.account_status='PENDING_ACTIVATION'
+                  AND a.account_kind='PRINCIPAL'
+                  AND EXISTS (SELECT 1 FROM iam.purchase_receipts p WHERE p.account_id=a.account_id)
+                FOR UPDATE OF a
+                """, id).isEmpty()) return false;
+        completeActivation(id, password);
+        return true;
+    }
+
+    private void completeActivation(UUID id, String password) {
         db.update(
                 "INSERT INTO iam.password_credentials(credential_id,account_id,password_hash)"
                         + " VALUES (?,?,?)",
