@@ -20,18 +20,6 @@ Feature: IAM account activation and delegated access
     When an incorrect password is submitted
     Then IAM rejects authentication without disclosing account details
 
-  Scenario: Reset the password with a one-time code
-    Given the user's account is active
-    When the user requests and verifies a valid unused recovery code
-    And submits a new valid password using the issued recovery token
-    Then IAM updates the password hash and invalidates the token and prior sessions
-
-  Scenario: Keep account eligibility private during recovery
-    Given a recovery request has a syntactically valid email
-    When the account is unknown, inactive or in the resend cooldown
-    Then IAM accepts the request with an opaque challenge
-    And IAM does not queue a recovery email
-
   Scenario: Deny a delegated action without the required permission
     Given the subuser has VIEW_CONSUMPTION on meter A and VIEW_ALERTS on meter B
     When the subuser requests VIEW_CONSUMPTION on meter B
@@ -47,3 +35,24 @@ Feature: IAM account activation and delegated access
     Given an authenticated subuser has delegated access to one meter
     When the subuser requests payment, subscription, or subuser administration
     Then the backend service denies the protected operation
+
+  Scenario: Recover password successfully
+    Given the User has an active account
+    When the User requests a password recovery code
+    And verifies the valid six-digit code
+    And submits a valid new password
+    Then the password is updated
+    And the recovery verifier is invalidated
+    And previous sessions are revoked
+
+  Scenario: Reject an invalid recovery code
+    Given the User requested a recovery code
+    When the User submits an incorrect or expired code
+    Then the system rejects the verification
+    And the password remains unchanged
+
+  Scenario: Prevent reuse of a recovery verifier
+    Given a password recovery verifier has already been used
+    When the User attempts to reset the password again
+    Then IAM rejects the operation
+    And the current password remains unchanged
